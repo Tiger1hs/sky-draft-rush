@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Sky Draft Rush — 75-Second Booth Run</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; background: #0b1026; color: #eef2ff;
+         min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 14px; }
+  h1 { font-size: clamp(22px, 4vw, 34px); letter-spacing: 1px; }
+  h1 .accent { color: #38bdf8; }
+  .sub { color: #a5b4fc; margin: 4px 0 12px; font-size: 14px; text-align: center; }
+  #hud { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-bottom: 10px; }
+  .stat { background: #171e3d; border: 1px solid #2b3560; border-radius: 10px; padding: 6px 14px; text-align: center; min-width: 92px; }
+  .stat b { display: block; font-size: 20px; color: #7dd3fc; }
+  .stat span { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #94a3c8; }
+  #wrap { position: relative; width: min(960px, 96vw); }
+  canvas { width: 100%; display: block; border-radius: 16px; border: 2px solid #2b3560; background: linear-gradient(#0e1a3f, #123); touch-action: none; }
+  .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+             background: rgba(8,12,32,.82); border-radius: 16px; text-align: center; padding: 20px; gap: 12px; }
+  .overlay h2 { font-size: clamp(24px, 5vw, 40px); }
+  .overlay p { color: #c7d2fe; max-width: 560px; line-height: 1.55; }
+  button { background: #0284c7; color: #fff; border: 0; border-radius: 999px; padding: 12px 30px; font-size: 17px;
+           font-weight: 700; cursor: pointer; }
+  button:hover { background: #0ea5e9; }
+  #draft { display: none; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  .card { background: #1b2450; border: 2px solid #38bdf8; border-radius: 14px; padding: 16px; width: 190px; cursor: pointer; text-align: left; }
+  .card:hover { background: #243064; transform: translateY(-3px); }
+  .card h3 { color: #7dd3fc; margin-bottom: 6px; font-size: 16px; }
+  .card p { font-size: 13px; color: #c7d2fe; }
+  .keys { color: #94a3c8; font-size: 13px; margin-top: 10px; text-align: center; }
+  #grade { font-size: 72px; font-weight: 900; color: #facc15; line-height: 1; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<h1>SKY <span class="accent">DRAFT</span> RUSH</h1>
+<p class="sub">A 75-second booth game: catch sky tokens, dodge storm clouds, draft a power-up every 15 seconds.</p>
+
+<div id="hud">
+  <div class="stat"><b id="time">75</b><span>Seconds</span></div>
+  <div class="stat"><b id="score">0</b><span>Score</span></div>
+  <div class="stat"><b id="combo">×1</b><span>Combo</span></div>
+  <div class="stat"><b id="lives">♥♥♥</b><span>Hull</span></div>
+  <div class="stat"><b id="best">0</b><span>Booth Best</span></div>
+</div>
+
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+
+  <div class="overlay" id="startScreen">
+    <h2>Ready for the booth run?</h2>
+    <p>Move the courier skiff with <b>← → ↑ ↓</b>, <b>WASD</b>, mouse or touch-drag.
+       Golden tokens score points and build your combo. Storm clouds break the combo and damage the hull.
+       Every 15 seconds the run pauses for a <b>draft pick</b> — choose 1 of 3 power-ups, just like a draft phase.</p>
+    <button id="startBtn">▶ Start 75s Run</button>
+    <p style="font-size:12px;color:#94a3c8">Original game. No third-party characters, artwork or music.</p>
+  </div>
+
+  <div class="overlay" id="draft">
+    <h2>Draft Pick</h2>
+    <p>Choose one power-up for the rest of the run:</p>
+    <div class="cards" id="draftCards"></div>
+  </div>
+
+  <div class="overlay hidden" id="endScreen">
+    <div id="grade">S</div>
+    <h2 id="endTitle">Run complete!</h2>
+    <p id="endStats"></p>
+    <button id="againBtn">↻ Play Again</button>
+  </div>
+</div>
+
+<p class="keys">←→↑↓ / WASD / mouse / touch-drag to move · P pause · M mute · Enter start/restart</p>
+
+<script>
+"use strict";
+const cv = document.getElementById("game"), ctx = cv.getContext("2d");
+const W = cv.width, H = cv.height;
+const $ = id => document.getElementById(id);
+const RUN_SECONDS = 75, DRAFT_EVERY = 15;
+
+const POWERS = [
+  { id:"magnet",  name:"🧲 Token Magnet",  desc:"Tokens within reach drift toward your skiff." },
+  { id:"shield",  name:"🛡️ Storm Shield",  desc:"Block the next storm hit completely. Stacks." },
+  { id:"boost",   name:"🚀 Tailwind",      desc:"+18% skiff speed for the rest of the run." },
+  { id:"combo",   name:"🔥 Combo Keeper",  desc:"Combo no longer resets when you miss a token." },
+  { id:"double",  name:"✨ Double Draft",  desc:"Golden tokens are worth double points." },
+  { id:"repair",  name:"🔧 Hull Repair",   desc:"Restore 1 hull point (max 5)." },
+];
+
+let state = "menu"; // menu | playing | draft | paused | over
+let player, tokens, storms, particles, keys = {}, pointer = null;
+let score, combo, bestCombo, lives, shields, timeLeft, elapsed, lastDraftAt, caught, missed, powers, muted = false;
+let lastTs = 0, spawnT = 0, stormT = 0, raf = null;
+let best = Number(localStorage.getItem("skyDraftRushBest") || 0);
+$("best").textContent = best;
+
+function reset() {
+  player = { x: W/2, y: H - 90, r: 22, speed: 430 };
+  tokens = []; storms = []; particles = [];
+  score = 0; combo = 0; bestCombo = 0; lives = 3; shields = 0;
+  timeLeft = RUN_SECONDS; elapsed = 0; lastDraftAt = 0;
+  caught = 0; missed = 0; powers = new Set();
+  spawnT = 0; stormT = 1.2;
+  syncHud();
+}
+function mult() { return 1 + Math.min(7, Math.floor(combo / 5)); }
+function syncHud() {
+  $("time").textContent = Math.max(0, Math.ceil(timeLeft));
+  $("score").textContent = score;
+  $("combo").textContent = "×" + mult() + (combo ? " (" + combo + ")" : "");
+  $("lives").textContent = "♥".repeat(Math.max(0, lives)) + (shields ? " 🛡" + shields : "");
+  $("best").textContent = best;
+}
+
+// --- tiny WebAudio bleeps (no audio files) ---
+let AC = null;
+function beep(freq, dur, type) {
+  if (muted) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(.12, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(.001, AC.currentTime + dur);
+    o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime + dur);
+  } catch (e) { /* audio is optional */ }
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < (n || 14); i++) {
+    const a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 220;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: .55, color });
+  }
+}
+
+function spawnToken() {
+  tokens.push({ x: 40 + Math.random() * (W - 80), y: -30, r: 15,
+                vy: 150 + Math.random() * 130 + elapsed * 1.6,
+                vx: (Math.random() - .5) * 60, spin: Math.random() * Math.PI });
+}
+function spawnStorm() {
+  storms.push({ x: 50 + Math.random() * (W - 100), y: -50, r: 30 + Math.random() * 16,
+                vy: 120 + Math.random() * 90 + elapsed * 1.2,
+                vx: (Math.random() - .5) * 90, wob: Math.random() * Math.PI * 2 });
+}
+
+function openDraft() {
+  state = "draft";
+  const pool = [...POWERS].sort(() => Math.random() - .5).slice(0, 3);
+  const box = $("draftCards"); box.innerHTML = "";
+  pool.forEach(p => {
+    const d = document.createElement("div");
+    d.className = "card";
+    d.innerHTML = "<h3>" + p.name + "</h3><p>" + p.desc + "</p>";
+    d.onclick = () => { applyPower(p); $("draft").style.display = "none"; state = "playing"; lastTs = performance.now(); };
+    box.appendChild(d);
+  });
+  $("draft").style.display = "flex";
+  beep(660, .15, "triangle");
+}
+function applyPower(p) {
+  powers.add(p.id);
+  if (p.id === "shield") shields++;
+  if (p.id === "boost") player.speed *= 1.18;
+  if (p.id === "repair") lives = Math.min(5, lives + 1);
+  burst(player.x, player.y, "#38bdf8", 22);
+  beep(880, .18, "triangle");
+  syncHud();
+}
+
+function endRun(reason) {
+  state = "over";
+  if (score > best) { best = score; localStorage.setItem("skyDraftRushBest", String(best)); }
+  const grade = score >= 2600 ? "S" : score >= 1900 ? "A" : score >= 1200 ? "B" : score >= 600 ? "C" : "D";
+  $("grade").textContent = grade;
+  $("endTitle").textContent = reason === "hull" ? "Hull breached!" : "Run complete!";
+  $("endStats").innerHTML =
+    "Score <b>" + score + "</b> · Tokens caught <b>" + caught + "</b> · Missed <b>" + missed + "</b><br>" +
+    "Best combo <b>" + bestCombo + "</b> · Booth best <b>" + best + "</b>" +
+    (powers.size ? "<br>Drafted: " + [...powers].join(", ") : "");
+  $("endScreen").classList.remove("hidden");
+  beep(grade === "S" || grade === "A" ? 1046 : 523, .35, "triangle");
+  syncHud();
+}
+
+function update(dt) {
+  elapsed += dt; timeLeft -= dt;
+  if (timeLeft <= 0) { timeLeft = 0; endRun("time"); return; }
+  if (elapsed - lastDraftAt >= DRAFT_EVERY && timeLeft > 4) { lastDraftAt = elapsed; openDraft(); return; }
+
+  // movement
+  let dx = (keys.ArrowRight || keys.d ? 1 : 0) - (keys.ArrowLeft || keys.a ? 1 : 0);
+  let dy = (keys.ArrowDown || keys.s ? 1 : 0) - (keys.ArrowUp || keys.w ? 1 : 0);
+  if (pointer) {
+    const px = pointer.x - player.x, py = pointer.y - player.y, d = Math.hypot(px, py);
+    if (d > 6) { dx = px / d; dy = py / d; } else { dx = dy = 0; }
+  }
+  const len = Math.hypot(dx, dy) || 1;
+  player.x = Math.max(player.r, Math.min(W - player.r, player.x + dx / len * player.speed * dt * (dx || dy ? 1 : 0)));
+  player.y = Math.max(player.r + 30, Math.min(H - player.r, player.y + dy / len * player.speed * dt * (dx || dy ? 1 : 0)));
+
+  spawnT -= dt; if (spawnT <= 0) { spawnToken(); spawnT = Math.max(.34, .78 - elapsed * .006); }
+  stormT -= dt; if (stormT <= 0) { spawnStorm(); stormT = Math.max(1.05, 2.3 - elapsed * .018); }
+
+  for (const t of tokens) {
+    t.spin += dt * 4;
+    if (powers.has("magnet")) {
+      const mx = player.x - t.x, my = player.y - t.y, d = Math.hypot(mx, my);
+      if (d < 170 && d > 1) { t.x += mx / d * 260 * dt; t.y += my / d * 260 * dt; }
+    }
+    t.x += t.vx * dt; t.y += t.vy * dt;
+  }
+  tokens = tokens.filter(t => {
+    if (Math.hypot(t.x - player.x, t.y - player.y) < t.r + player.r) {
+      caught++; combo++; bestCombo = Math.max(bestCombo, combo);
+      score += 40 * mult() * (powers.has("double") ? 2 : 1);
+      burst(t.x, t.y, "#facc15"); beep(620 + mult() * 60, .09);
+      return false;
+    }
+    if (t.y > H + 40) { missed++; if (!powers.has("combo")) combo = 0; return false; }
+    return true;
+  });
+
+  for (const s of storms) { s.wob += dt * 2.4; s.x += (s.vx + Math.sin(s.wob) * 40) * dt; s.y += s.vy * dt; }
+  storms = storms.filter(s => {
+    if (Math.hypot(s.x - player.x, s.y - player.y) < s.r + player.r - 8) {
+      burst(s.x, s.y, "#94a3c8", 20);
+      if (shields > 0) { shields--; beep(440, .15, "square"); }
+      else { lives--; combo = 0; beep(160, .3, "sawtooth"); if (lives <= 0) { syncHud(); endRun("hull"); } }
+      return false;
+    }
+    return s.y < H + 70;
+  });
+
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 320 * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  syncHud();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  // sky lanes
+  ctx.strokeStyle = "rgba(56,189,248,.14)"; ctx.lineWidth = 2;
+  for (let i = 1; i < 6; i++) { ctx.beginPath(); ctx.moveTo(W / 6 * i, 0); ctx.lineTo(W / 6 * i, H); ctx.stroke(); }
+  // tokens
+  for (const t of tokens) {
+    ctx.save(); ctx.translate(t.x, t.y); ctx.rotate(t.spin);
+    ctx.fillStyle = "#facc15"; ctx.strokeStyle = "#a16207"; ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a = -Math.PI / 2 + i * Math.PI * 2 / 5, a2 = a + Math.PI / 5;
+      ctx.lineTo(Math.cos(a) * t.r, Math.sin(a) * t.r);
+      ctx.lineTo(Math.cos(a2) * t.r * .48, Math.sin(a2) * t.r * .48);
+    }
+    ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore();
+  }
+  // storms
+  for (const s of storms) {
+    ctx.fillStyle = "#475569";
+    for (const [ox, oy, rr] of [[-s.r*.55, 4, s.r*.62], [0, -6, s.r*.8], [s.r*.55, 4, s.r*.62]]) {
+      ctx.beginPath(); ctx.arc(s.x + ox, s.y + oy, rr, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = "#fde047";
+    ctx.beginPath();
+    ctx.moveTo(s.x + 2, s.y + 8); ctx.lineTo(s.x - 8, s.y + 30); ctx.lineTo(s.x + 1, s.y + 30);
+    ctx.lineTo(s.x - 4, s.y + 48); ctx.lineTo(s.x + 12, s.y + 24); ctx.lineTo(s.x + 3, s.y + 24);
+    ctx.closePath(); ctx.fill();
+  }
+  // player skiff
+  if (player) {
+    ctx.save(); ctx.translate(player.x, player.y);
+    if (shields > 0) { ctx.strokeStyle = "rgba(56,189,248,.8)"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, 0, player.r + 10, 0, Math.PI * 2); ctx.stroke(); }
+    ctx.fillStyle = "#0ea5e9";
+    ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(20, 16); ctx.lineTo(6, 10); ctx.lineTo(-6, 10); ctx.lineTo(-20, 16);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#e0f2fe"; ctx.beginPath(); ctx.arc(0, -4, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fb923c";
+    ctx.beginPath(); ctx.moveTo(-6, 14); ctx.lineTo(0, 30 + Math.random() * 8); ctx.lineTo(6, 14); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life * 1.8); ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (state === "paused") {
+    ctx.fillStyle = "rgba(8,12,32,.6)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 42px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("PAUSED — press P to resume", W / 2, H / 2);
+  }
+}
+
+function loop(ts) {
+  const dt = Math.min(.05, (ts - lastTs) / 1000 || 0);
+  lastTs = ts;
+  if (state === "playing") update(dt);
+  draw();
+  raf = requestAnimationFrame(loop);
+}
+function start() {
+  reset();
+  $("startScreen").classList.add("hidden");
+  $("endScreen").classList.add("hidden");
+  $("draft").style.display = "none";
+  state = "playing"; lastTs = performance.now();
+  beep(784, .12, "triangle");
+}
+$("startBtn").onclick = start;
+$("againBtn").onclick = start;
+
+addEventListener("keydown", e => {
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  keys[k] = true;
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+  if (k === "p" && (state === "playing" || state === "paused")) state = state === "playing" ? "paused" : "playing";
+  if (k === "m") muted = !muted;
+  if (e.key === "Enter" && (state === "menu" || state === "over")) start();
+});
+addEventListener("keyup", e => { keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = false; });
+
+function toCanvas(e) {
+  const r = cv.getBoundingClientRect();
+  const src = e.touches ? e.touches[0] : e;
+  return { x: (src.clientX - r.left) * W / r.width, y: (src.clientY - r.top) * H / r.height };
+}
+cv.addEventListener("pointerdown", e => { pointer = toCanvas(e); });
+cv.addEventListener("pointermove", e => { if (pointer) pointer = toCanvas(e); });
+addEventListener("pointerup", () => { pointer = null; });
+
+reset();
+raf = requestAnimationFrame(loop);
+</script>
+</body>
+</html>
